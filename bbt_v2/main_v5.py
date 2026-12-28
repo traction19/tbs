@@ -8,6 +8,9 @@ booking berbasis kalender (menggunakan streamlit-calendar) serta form input,
 admin panel, dan validasi lengkap.
 """
 
+import base64
+import hmac
+import logging
 import streamlit as st
 import pandas as pd
 from datetime import datetime, date, time, timedelta
@@ -15,10 +18,18 @@ import calendar as calendar_module
 import re
 from supabase import create_client, Client
 import bcrypt
-from typing import Tuple
+from typing import Callable, Tuple
 import os
 import uuid
-from streamlit_calendar import calendar
+from starlette.concurrency import run_in_threadpool
+from starlette.requests import Request
+from starlette.responses import JSONResponse
+from starlette.routing import Route
+
+if __name__ == "__main__":
+    # Harus di-import saat halaman dibuka. Kalau ter-import lebih dulu saat API
+    # dimuat, komponennya tidak terdaftar di Streamlit dan kalender kosong (404).
+    from streamlit_calendar import calendar
 
 # ─────────────────────────────────────────────────────────────
 # GLOBAL BOOKING CONFIG
@@ -54,12 +65,13 @@ MEETING_ROOMS = (
 # ──────────────────────────────────────────────────────────────────────────────
 # 1. KONFIGURASI HALAMAN & CSS
 # ──────────────────────────────────────────────────────────────────────────────
-st.set_page_config(
-    page_title="Online Booking Meeting Room Warga PnT TSO 19th Floor",
-    page_icon="🏢",
-    layout="wide",
-    initial_sidebar_state="collapsed",
-)
+if __name__ == "__main__":  # hanya saat halaman dibuka, bukan saat API dimuat
+    st.set_page_config(
+        page_title="Online Booking Meeting Room Warga PnT TSO 19th Floor",
+        page_icon="🏢",
+        layout="wide",
+        initial_sidebar_state="collapsed",
+    )
 
 def load_css() -> None:
     """Memuat custom CSS bergaya minimalis Apple-like dengan font Poppins & Inter."""
@@ -143,7 +155,8 @@ def load_css() -> None:
     )
 
 
-load_css()
+if __name__ == "__main__":
+    load_css()
 
 # ──────────────────────────────────────────────────────────────────────────────
 # 2. INISIALISASI SUPABASE
@@ -746,7 +759,283 @@ def admin_page() -> None:
         st.error(f"Gagal memuat data: {err}")
 
 # ──────────────────────────────────────────────────────────────────────────────
-# 8. ROUTING APLIKASI
+# 8. REST API
+# ──────────────────────────────────────────────────────────────────────────────
+# Berjalan di server dan port yang sama dengan UI (lihat st.App di akhir file).
+#
+#   GET    /api/rooms            daftar ruang meeting
+#   GET    /api/bookings         daftar booking (filter & paging lewat query string)
+#   GET    /api/bookings/{id}    detail satu booking
+#   POST   /api/bookings         buat booking            (= form booking)
+#   POST   /api/bookings/weekly  buat jadwal weekly      (= halaman weekly)
+#   DELETE /api/bookings/{id}    hapus booking           (= admin panel)
+#
+# Semua endpoint butuh header "X-API-Key" yang sama dengan [api] key di
+# .streamlit/secrets.toml. DELETE juga butuh username & password admin (Basic Auth).
+#
+# Kode di bagian ini berjalan di luar sesi Streamlit, jadi jangan memakai
+# st.error / st.stop / st.session_state di sini.
+API_COLUMNS = (
+    "id,nama,subdir,floor,ruang_meeting,tanggal_booking,"
+    "waktu_mulai,waktu_selesai,keterangan"
+)
+API_FLOORS = ("19",)
+API_DEFAULT_LIMIT = 100
+API_MAX_LIMIT = 500  # di bawah batas 1000 baris per request bawaan Supabase
+API_MAX_PAGE = 1_000_000
+
+logger = logging.getLogger(__name__)
+
+class ApiError(Exception):
+    """Error yang dikirim ke pemanggil API sebagai JSON."""
+
+    def __init__(self, status: int, errors: str | list[str], headers: dict | None = None):
+        super().__init__(errors)
+        self.status = status
+        self.errors = [errors] if isinstance(errors, str) else errors
+        self.headers = headers
+
+
+def api_secret(section: str) -> dict:
+    try:
+        return dict(st.secrets.get(section, {}))
+    except Exception:  # secrets.toml tidak ada atau tidak bisa dibaca
+        return {}
+
+
+def api_supabase() -> Client:
+    cfg = api_secret("supabase")
+    if not cfg.get("url") or not cfg.get("key"):
+        raise ApiError(503, "Konfigurasi Supabase tidak ditemukan dalam secrets")
+    return create_client(cfg["url"], cfg["key"])
+
+
+def api_check_key(request: Request) -> None:
+    expected = str(api_secret("api").get("key", ""))
+    if not expected:
+        raise ApiError(503, "API belum aktif: isi [api] key di secrets.toml")
+    given = request.headers.get("x-api-key", "")
+    if not hmac.compare_digest(given.encode(), expected.encode()):
+        raise ApiError(401, "X-API-Key tidak ada atau salah")
+
+
+def api_check_admin(request: Request) -> None:
+    """Memakai akun admin yang sama dengan halaman Admin Login."""
+    cfg = api_secret("admin")
+    try:
+        scheme, encoded = request.headers.get("authorization", "").split(" ", 1)
+        username, password = base64.b64decode(encoded).decode().split(":", 1)
+        valid = (
+            scheme.lower() == "basic"
+            and username == cfg.get("username", "admin")
+            and bcrypt.checkpw(password.encode(), cfg.get("password_hash", "").encode())
+        )
+    except ValueError:  # header rusak atau password_hash kosong
+        valid = False
+    if not valid:
+        raise ApiError(
+            401, "Username atau password admin salah", {"WWW-Authenticate": "Basic"}
+        )
+
+
+def api_parse_date(value: object, field: str) -> date:
+    try:
+        return datetime.strptime(value, "%Y-%m-%d").date()
+    except (TypeError, ValueError):
+        raise ApiError(422, f"{field} harus berformat YYYY-MM-DD") from None
+
+
+def api_parse_time(value: object, field: str) -> time:
+    for fmt in ("%H:%M", "%H:%M:%S"):
+        try:
+            return datetime.strptime(value, fmt).time()
+        except (TypeError, ValueError):
+            continue
+    raise ApiError(422, f"{field} harus berformat HH:MM atau HH:MM:SS")
+
+
+def api_parse_int(value: str, field: str, minimum: int, maximum: int) -> int:
+    try:
+        number = int(value)
+    except ValueError:
+        number = minimum - 1
+    if not minimum <= number <= maximum:
+        raise ApiError(422, f"{field} harus angka {minimum} sampai {maximum}")
+    return number
+
+
+def api_save_bookings(supabase: Client, body: dict, dates: list[date]) -> list[dict]:
+    """Validasi dengan aturan yang sama seperti form UI, lalu simpan semua tanggal."""
+    text = {}
+    for field in ("nama", "subdir", "ruang_meeting", "keterangan"):
+        value = body.get(field)
+        text[field] = value.strip() if isinstance(value, str) else ""
+    floor = str(body.get("floor", API_FLOORS[0]))
+    start = api_parse_time(body.get("waktu_mulai"), "waktu_mulai")
+    end = api_parse_time(body.get("waktu_selesai"), "waktu_selesai")
+
+    errors = []
+    for valid, msg in (validate_name(text["nama"]), validate_time_range(start, end)):
+        if not valid:
+            errors.append(msg)
+    if not text["subdir"]:
+        errors.append("Subdir harus diisi")
+    if floor not in API_FLOORS:
+        errors.append(f"floor harus salah satu dari: {', '.join(API_FLOORS)}")
+    if text["ruang_meeting"] not in MEETING_ROOMS:
+        errors.append("ruang_meeting tidak terdaftar, lihat GET /api/rooms")
+    if len(text["keterangan"]) < 10:
+        errors.append("Keterangan Meeting minimal 10 karakter")
+    # Dihitung per request: BOOKING_START_DATE di modul ini tidak ikut berganti hari.
+    today = date.today()
+    if dates[0] < today or dates[-1] > add_months(today, 6):
+        errors.append("Tanggal booking hanya dapat dipilih sampai 6 bulan dari hari ini")
+    if errors:
+        raise ApiError(422, errors)
+
+    conflicts = []
+    for d in dates:
+        valid, msg = validate_booking_conflict(supabase, d, start, end, text["ruang_meeting"])
+        if not valid and not msg.startswith("Konflik"):
+            raise ApiError(502, msg)  # pengecekan gagal, bukan jadwal bentrok
+        if not valid:
+            conflicts.append(f"{d} -> {msg}")
+    if conflicts:
+        raise ApiError(409, conflicts)
+
+    rows = [
+        {
+            **text,
+            "floor": floor,
+            "tanggal_booking": str(d),
+            "waktu_mulai": start.strftime("%H:%M:%S"),
+            "waktu_selesai": end.strftime("%H:%M:%S"),
+        }
+        for d in dates
+    ]
+    # Satu insert untuk semua baris: tersimpan semua atau tidak sama sekali.
+    saved = supabase.table("bookings19").insert(rows).execute().data
+    return [{col: row.get(col) for col in API_COLUMNS.split(",")} for row in saved]
+
+
+def api_list_rooms(request: Request, body: dict) -> tuple[int, dict]:
+    return 200, {"data": list(MEETING_ROOMS)}
+
+
+def api_list_bookings(request: Request, body: dict) -> tuple[int, dict]:
+    params = request.query_params
+    allowed = {"tanggal", "dari", "sampai", "ruang_meeting", "page", "limit"}
+    unknown = sorted(set(params) - allowed)
+    if unknown:
+        raise ApiError(422, f"Parameter tidak dikenal: {', '.join(unknown)}")
+    limit = api_parse_int(params.get("limit", str(API_DEFAULT_LIMIT)), "limit", 1, API_MAX_LIMIT)
+    page = api_parse_int(params.get("page", "1"), "page", 1, API_MAX_PAGE)
+    offset = (page - 1) * limit
+
+    query = api_supabase().table("bookings19").select(API_COLUMNS)
+    if "tanggal" in params:
+        query = query.eq("tanggal_booking", str(api_parse_date(params["tanggal"], "tanggal")))
+    if "dari" in params:
+        query = query.gte("tanggal_booking", str(api_parse_date(params["dari"], "dari")))
+    if "sampai" in params:
+        query = query.lte("tanggal_booking", str(api_parse_date(params["sampai"], "sampai")))
+    if "ruang_meeting" in params:
+        if params["ruang_meeting"] not in MEETING_ROOMS:
+            raise ApiError(422, "ruang_meeting tidak terdaftar, lihat GET /api/rooms")
+        query = query.eq("ruang_meeting", params["ruang_meeting"])
+
+    # Ambil satu baris ekstra untuk tahu apakah masih ada halaman berikutnya.
+    rows = (
+        query.order("tanggal_booking")
+        .order("waktu_mulai")
+        .order("id")
+        .range(offset, offset + limit)
+        .execute()
+        .data
+    )
+    return 200, {
+        "data": rows[:limit],
+        "page": page,
+        "limit": limit,
+        "has_more": len(rows) > limit,
+    }
+
+
+def api_get_booking(request: Request, body: dict) -> tuple[int, dict]:
+    booking_id = request.path_params["booking_id"]
+    rows = (
+        api_supabase().table("bookings19").select(API_COLUMNS).eq("id", booking_id).execute().data
+    )
+    if not rows:
+        raise ApiError(404, "Booking tidak ditemukan")
+    return 200, {"data": rows[0]}
+
+
+def api_create_booking(request: Request, body: dict) -> tuple[int, dict]:
+    booking_date = api_parse_date(body.get("tanggal_booking"), "tanggal_booking")
+    return 201, {"data": api_save_bookings(api_supabase(), body, [booking_date])[0]}
+
+
+def api_create_weekly(request: Request, body: dict) -> tuple[int, dict]:
+    first = api_parse_date(body.get("tanggal_mulai"), "tanggal_mulai")
+    last = api_parse_date(body.get("tanggal_selesai"), "tanggal_selesai")
+    if last < first:
+        raise ApiError(422, "Tanggal Selesai harus setelah atau sama dengan Tanggal Mulai")
+    if last > add_months(date.today(), 6):
+        raise ApiError(422, "Tanggal booking hanya dapat dipilih sampai 6 bulan dari hari ini")
+    if first < date.today():
+        raise ApiError(422, "tanggal_mulai tidak boleh sebelum hari ini")
+    dates = [first + timedelta(days=n) for n in range(0, (last - first).days + 1, 7)]
+    return 201, {"data": api_save_bookings(api_supabase(), body, dates)}
+
+
+def api_delete_booking(request: Request, body: dict) -> tuple[int, dict]:
+    api_check_admin(request)
+    booking_id = request.path_params["booking_id"]
+    deleted = api_supabase().table("bookings19").delete().eq("id", booking_id).execute().data
+    if not deleted:
+        raise ApiError(404, "Booking tidak ditemukan")
+    return 200, {"deleted_id": booking_id}
+
+
+def api_route(path: str, method: str, handler: Callable) -> Route:
+    """Bungkus handler: cek API key, baca JSON, ubah semua error menjadi JSON."""
+
+    async def endpoint(request: Request) -> JSONResponse:
+        try:
+            api_check_key(request)
+            body = {}
+            if method == "POST":
+                try:
+                    body = await request.json()
+                except ValueError:
+                    raise ApiError(400, "Body harus berupa JSON yang valid") from None
+                if not isinstance(body, dict):
+                    raise ApiError(400, "Body harus berupa objek JSON")
+            # Client Supabase bersifat blocking, jadi jalankan di thread terpisah
+            # supaya UI tidak ikut tertahan.
+            status, payload = await run_in_threadpool(handler, request, body)
+            return JSONResponse(payload, status_code=status)
+        except ApiError as err:
+            return JSONResponse({"errors": err.errors}, err.status, err.headers)
+        except Exception:
+            logger.exception("API %s %s gagal", method, path)
+            return JSONResponse({"errors": ["Gagal memproses data di Supabase"]}, 502)
+
+    return Route(path, endpoint, methods=[method])
+
+
+API_ROUTES = [
+    api_route("/api/rooms", "GET", api_list_rooms),
+    api_route("/api/bookings", "GET", api_list_bookings),
+    api_route("/api/bookings", "POST", api_create_booking),
+    api_route("/api/bookings/weekly", "POST", api_create_weekly),
+    api_route("/api/bookings/{booking_id:int}", "GET", api_get_booking),
+    # api_route("/api/bookings/{booking_id:int}", "DELETE", api_delete_booking),
+]
+
+# ──────────────────────────────────────────────────────────────────────────────
+# 9. ROUTING APLIKASI
 # ──────────────────────────────────────────────────────────────────────────────
 def main() -> None:
     if "page" not in st.session_state:
@@ -762,5 +1051,10 @@ def main() -> None:
         admin_page()
 
 # Jalankan aplikasi
+# `streamlit run main_v5.py` memuat file ini dengan dua cara:
+#   - sekali sebagai modul  -> membuat server (UI + API)
+#   - sebagai "__main__"    -> menggambar halaman, setiap kali UI dibuka/di-refresh
 if __name__ == "__main__":
     main()
+else:
+    app = st.App(__file__, routes=API_ROUTES)
